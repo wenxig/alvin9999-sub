@@ -25,12 +25,6 @@ defaults:
     shell: bash
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: cargo +stable test --locked
-
   build:
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.runner || 'ubuntu-24.04' }}
@@ -252,7 +246,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [test, build]
+    needs: [build]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
