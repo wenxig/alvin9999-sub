@@ -30,7 +30,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
-          persist-credentials: true
+          persist-credentials: false
           sparse-checkout: |
             data
 
@@ -58,14 +58,49 @@ jobs:
           current_time=$(date '+%Y-%m-%d %H:%M:%S CST')
           printf '{"schemaVersion":1,"label":"CI 最近运行","message":"%s","color":"brightgreen"}\n' "$current_time" > data/ci-status.json
 
-      - name: Commit & Push generated files
+      - name: Publish signed commit for generated files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/ci-status.json data/sub.txt data/sub.yaml
           if git diff --cached --quiet; then
             echo 'No generated changes to commit.'
             exit 0
           fi
-          git commit -m "chore: update CI status and subscriptions [skip ci]"
-          git push
+          if [[ "$GITHUB_REF_TYPE" != branch ]]; then
+            echo "Cannot publish generated files from $GITHUB_REF. Select a branch." >&2
+            exit 1
+          fi
+
+          head_oid=$(git rev-parse HEAD)
+          # GitHub signs commits created by this mutation using the workflow token.
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg branch "$GITHUB_REF_NAME" \
+            --arg head "$head_oid" \
+            --rawfile status data/ci-status.json \
+            --rawfile text data/sub.txt \
+            --rawfile yaml data/sub.yaml \
+            '{
+              query: "mutation ($input: CreateCommitOnBranchInput!) {
+                createCommitOnBranch(input: $input) {
+                  commit { url signature { isValid } }
+                }
+              }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repository, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {headline: "chore: update CI status and subscriptions [skip ci]"},
+                fileChanges: {additions: [
+                  {path: "data/ci-status.json", contents: ($status | @base64)},
+                  {path: "data/sub.txt", contents: ($text | @base64)},
+                  {path: "data/sub.yaml", contents: ($yaml | @base64)}
+                ]}
+              }}
+            }' | gh api graphql --method POST --input - | jq -er '
+              .data.createCommitOnBranch.commit
+              | if .signature.isValid then .url
+                else error("GitHub did not verify the commit signature for \(.url)")
+                end
+            '
