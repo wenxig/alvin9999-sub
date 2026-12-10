@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   fetch-wiki:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    if: github.ref_type == 'branch' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
@@ -58,49 +58,23 @@ jobs:
           current_time=$(date '+%Y-%m-%d %H:%M:%S CST')
           printf '{"schemaVersion":1,"label":"CI 最近运行","message":"%s","color":"brightgreen"}\n' "$current_time" > data/ci-status.json
 
-      - name: Publish signed commit for generated files
-        shell: bash
+      - name: Stage generated files
+        run: git add -A -- data/
+
+      - name: Publish signed commit
+        id: publish
+        uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
+        with:
+          repo: ${{ github.repository }}
+          branch: ${{ github.ref_name }}
+          file_pattern: data/
+          commit_message: 'chore: update CI status and subscriptions [skip ci]'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Verify commit signature
+        if: steps.publish.outputs.commit-hash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          git add data/ci-status.json data/sub.txt data/sub.yaml
-          if git diff --cached --quiet; then
-            echo 'No generated changes to commit.'
-            exit 0
-          fi
-          if [[ "$GITHUB_REF_TYPE" != branch ]]; then
-            echo "Cannot publish generated files from $GITHUB_REF. Select a branch." >&2
-            exit 1
-          fi
-
-          head_oid=$(git rev-parse HEAD)
-          # GitHub signs commits created by this mutation using the workflow token.
-          jq -n \
-            --arg repository "$GITHUB_REPOSITORY" \
-            --arg branch "$GITHUB_REF_NAME" \
-            --arg head "$head_oid" \
-            --rawfile status data/ci-status.json \
-            --rawfile text data/sub.txt \
-            --rawfile yaml data/sub.yaml \
-            '{
-              query: "mutation ($input: CreateCommitOnBranchInput!) {
-                createCommitOnBranch(input: $input) {
-                  commit { url signature { isValid } }
-                }
-              }",
-              variables: {input: {
-                branch: {repositoryNameWithOwner: $repository, branchName: $branch},
-                expectedHeadOid: $head,
-                message: {headline: "chore: update CI status and subscriptions [skip ci]"},
-                fileChanges: {additions: [
-                  {path: "data/ci-status.json", contents: ($status | @base64)},
-                  {path: "data/sub.txt", contents: ($text | @base64)},
-                  {path: "data/sub.yaml", contents: ($yaml | @base64)}
-                ]}
-              }}
-            }' | gh api graphql --method POST --input - | jq -er '
-              .data.createCommitOnBranch.commit
-              | if .signature.isValid then .url
-                else error("GitHub did not verify the commit signature for \(.url)")
-                end
-            '
+          COMMIT_SHA: ${{ steps.publish.outputs.commit-hash }}
+        run: gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT_SHA" --jq '.commit.verification.verified' | grep -Fx true
